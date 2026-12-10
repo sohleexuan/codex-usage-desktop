@@ -1131,27 +1131,44 @@ fn restart_codex_desktop() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let script = r#"
-$procs = Get-Process -Name Codex -ErrorAction SilentlyContinue | Where-Object {
-  $_.Path -like '*\WindowsApps\OpenAI.Codex_*\app\Codex.exe' -or
-  $_.Path -like '*\Programs\Codex\Codex.exe'
+$log = Join-Path $env:TEMP 'codex-usage-restart.log'
+function Find-Codex {
+  Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessName -match '^(Codex|ChatGPT)$' -and
+    $_.Path -and
+    $_.Path -notlike '*\resources\codex.exe' -and
+    $_.Path -notlike '*codex-usage*'
+  }
 }
-if (-not $procs) { exit 0 }
-$exe = ($procs | Select-Object -First 1).Path
+$procs = @(Find-Codex)
+"$(Get-Date -Format o) found $($procs.Count): $($procs.Path -join '; ')" | Out-File $log -Append
+if ($procs.Count -eq 0) { exit 0 }
+$exe = $procs[0].Path
 $procs | ForEach-Object { $_.CloseMainWindow() | Out-Null }
-Start-Sleep -Milliseconds 800
-Get-Process -Name Codex -ErrorAction SilentlyContinue | Where-Object {
-  $_.Path -like '*\WindowsApps\OpenAI.Codex_*\app\Codex.exe' -or
-  $_.Path -like '*\Programs\Codex\Codex.exe'
-} | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
-if ($exe -like '*\WindowsApps\*') {
-  Start-Process explorer.exe 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App'
-} else {
-  Start-Process $exe
+Start-Sleep -Milliseconds 1000
+@(Find-Codex) | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 700
+try {
+  if ($exe -like '*\WindowsApps\*') {
+    Start-Process explorer.exe 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App'
+  } else {
+    Start-Process $exe
+  }
+  "$(Get-Date -Format o) relaunched $exe" | Out-File $log -Append
+} catch {
+  "$(Get-Date -Format o) relaunch failed: $_" | Out-File $log -Append
+  Start-Process $exe -ErrorAction SilentlyContinue
 }
 "#;
     std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .map(|s| s.success())
