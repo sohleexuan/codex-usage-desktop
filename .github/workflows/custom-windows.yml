@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: feat/accounts-absolute-reset-time
+          ref: custom/auto-restart-codex
       - uses: pnpm/action-setup@v6
         with:
           version: 10
