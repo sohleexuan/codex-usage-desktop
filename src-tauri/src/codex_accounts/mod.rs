@@ -1109,16 +1109,60 @@ pub(crate) async fn switch_codex_account(
 ) -> Result<SwitchResult, String> {
     let service = service.inner().clone();
     let local_quota = local_quota.inner().clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let mut result = tauri::async_runtime::spawn_blocking(move || {
         let result = service.switch(&account_id, &expected_auth_context);
         local_quota.auth_changed();
         result
     })
     .await
     .map_err(|_| "accountTaskFailed")??;
+    if restart_codex_desktop() {
+        result.restart_required = false;
+    }
     changed(&app);
     Ok(result)
 }
+
+/// Custom build: after switching accounts, restart the Codex desktop app so
+/// the new login takes effect without the user restarting it manually.
+/// Returns true when no manual restart is needed (app restarted or not running).
+#[cfg(windows)]
+fn restart_codex_desktop() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$procs = Get-Process -Name Codex -ErrorAction SilentlyContinue | Where-Object {
+  $_.Path -like '*\WindowsApps\OpenAI.Codex_*\app\Codex.exe' -or
+  $_.Path -like '*\Programs\Codex\Codex.exe'
+}
+if (-not $procs) { exit 0 }
+$exe = ($procs | Select-Object -First 1).Path
+$procs | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+Start-Sleep -Milliseconds 800
+Get-Process -Name Codex -ErrorAction SilentlyContinue | Where-Object {
+  $_.Path -like '*\WindowsApps\OpenAI.Codex_*\app\Codex.exe' -or
+  $_.Path -like '*\Programs\Codex\Codex.exe'
+} | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+if ($exe -like '*\WindowsApps\*') {
+  Start-Process explorer.exe 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App'
+} else {
+  Start-Process $exe
+}
+"#;
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn restart_codex_desktop() -> bool {
+    false
+}
+
 #[tauri::command]
 pub(crate) async fn remove_codex_account(
     app: tauri::AppHandle,
