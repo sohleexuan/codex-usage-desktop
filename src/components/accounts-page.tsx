@@ -164,7 +164,7 @@ export function AccountsPage({ list, listError, reload, refresh, refreshing, ref
     const unit = minutes < 60 ? "minute" : minutes < 1440 ? "hour" : "day";
     return new Intl.RelativeTimeFormat(locale, { numeric: "auto" }).format(-Math.floor(minutes / (unit === "day" ? 1440 : unit === "hour" ? 60 : 1)), unit);
   };
-  const renderResetTime = (at: string | null, includeDate: boolean) => {
+  const renderResetTime = (at: string | null) => {
     if (!at) return t("limits.reset_unavailable");
     const timestamp = Date.parse(at);
     if (!Number.isFinite(timestamp)) return t("limits.reset_unavailable");
@@ -180,7 +180,7 @@ export function AccountsPage({ list, listError, reload, refresh, refreshing, ref
     return <>
       {t("accounts.reset_in", { time: parts.join(" ") })}{" "}
       <time className="account-reset-at" dateTime={at}>
-        {t("accounts.reset_at_parenthetical", { time: formatQuotaResetTime(timestamp, includeDate) })}
+        {t("accounts.reset_at_parenthetical", { time: formatQuotaResetTime(timestamp, true) })}
       </time>
     </>;
   };
@@ -364,7 +364,7 @@ export function AccountsPage({ list, listError, reload, refresh, refreshing, ref
                 <div className="account-quota-name">{t(name)}{limitsStale ? ` · ${t("accounts.last_data")}` : low ? ` · ${t("accounts.low_quota")}` : ""}</div>
                 <div className="account-amount"><span className="account-number">{remaining ?? "—"}{remaining != null ? <small>%</small> : null}</span><span className="account-remaining">{remaining != null ? t("limits.remaining") : t("accounts.unknown")}</span></div>
                 <div className="account-meter" data-quota={kind} role="meter" aria-label={t(name)} aria-valuemin={0} aria-valuemax={100} aria-valuenow={remaining ?? undefined} aria-valuetext={remaining == null ? t("accounts.unknown") : `${remaining}% ${t("limits.remaining")}`}><span style={{ width: `${remaining ?? 0}%` }} /></div>
-                <p className="account-reset">{limitsStale ? t("accounts.reset_pending") : renderResetTime(window?.resetsAt ?? null, kind !== "5h")}</p>
+                <p className="account-reset">{limitsStale ? t("accounts.reset_pending") : renderResetTime(window?.resetsAt ?? null)}</p>
               </section>;
             })}
           </div>
