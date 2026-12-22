@@ -5,12 +5,12 @@ import {
   parseToolContentBlocks, parseUserInputAnswers, processSignal, splitWebSearchResults, summarizeOutput,
   type ConversationBlock, type DisplayTokenUsageItem, type ExecOutput, type NestedActivity, type ReplayItem, type TimelineEntry, type TokenUsageItem, type ToolActivity, type UserInputQuestion, type WebSearchResult,
 } from "@/lib/session-conversation";
-import { lazy, memo, Suspense, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { AlertTriangle, ArrowDownToLine, ArrowUpToLine, Bot, Check, ChevronDown, ChevronRight, Clipboard, Clock3, CodeXml, Coins, Database, FileDiff, FileJson, FolderOpen, GitBranch, Info, List, Loader2, RefreshCcw, MessageSquare, Search, Terminal, Wrench } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
-import { fetchSessionDetail, rescanSession, revealInFileManager, type ScanResponse, type SessionDetailRow, type SessionReplayDetail } from "@/lib/api";
+import { fetchSessionDetail, fetchSessionRaw, rescanSession, revealInFileManager, type ScanResponse, type SessionDetailRow, type SessionReplayDetail } from "@/lib/api";
 import { formatCurrency, formatNumber, formatPercent } from "@/lib/formatters";
 import { projectLabel, sessionProjectReferences } from "@/lib/project-reference";
 import { SessionQuotaUsageView } from "./session-quota-usage";
@@ -23,7 +23,9 @@ import type { SessionSearchHit } from "@/lib/session-search";
 
 type SessionDetailModalProps = {
   session: SessionDetailRow;
+  sessions?: SessionDetailRow[];
   isActive?: boolean;
+  retainReplay?: boolean;
   showSessionCredits?: boolean;
   onClose: () => void;
   onScanComplete?: (session: SessionDetailRow, previousPath: string, scan: ScanResponse) => Promise<void>;
@@ -43,6 +45,7 @@ const NESTED_TOOL_NAMES: Record<NestedActivity["kind"], string> = {
 const DISCLOSURE_BUTTON_CLASS = "rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 const ITEM_ACTION_BUTTON_CLASS = `flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground hover:bg-muted hover:text-foreground ${DISCLOSURE_BUTTON_CLASS}`;
 const MarkdownContent = lazy(() => import("./markdown-content").then((module) => ({ default: module.MarkdownContent })));
+const SessionCwdContext = createContext<string | null>(null);
 
 const ITEM_TONES = {
   system: "border-zinc-300/70 bg-zinc-100/60 dark:border-zinc-700/70 dark:bg-zinc-900/40",
@@ -92,8 +95,7 @@ function formatBytes(bytes: number) {
 
 function buildRawPreview(rawJsonl: string) {
   return rawJsonl
-    .split("\n")
-    .slice(0, RAW_PREVIEW_LINES)
+    .split("\n", RAW_PREVIEW_LINES)
     .map((line) => (line.length > RAW_PREVIEW_LINE_LENGTH ? `${line.slice(0, RAW_PREVIEW_LINE_LENGTH)}...` : line))
     .join("\n");
 }
@@ -167,10 +169,30 @@ function TokenMetadata({ usage }: { usage: DisplayTokenUsageItem }) {
   );
 }
 
-function RawJsonlDisclosure({ rawJsonl, actions }: { rawJsonl: string[]; actions?: ReactNode }) {
+type RawRecords = string[] | { path: string; lines: number[] };
+
+function RawRecordText({ records }: { records: RawRecords }) {
+  const { t } = useTranslation();
+  const [text, setText] = useState<string | null>(null);
+  const path = Array.isArray(records) ? null : records.path;
+  const numbers = Array.isArray(records) ? "" : records.lines.join(",");
+  useEffect(() => {
+    if (!path) return;
+    let active = true;
+    setText(null);
+    void fetchSessionRaw(path, numbers.split(",").map(Number)).then(
+      (value) => { if (active) setText(value); },
+      (error) => { if (active) setText(String(error)); },
+    );
+    return () => { active = false; };
+  }, [path, numbers]);
+  return Array.isArray(records) ? records.join("\n") : text ?? t("sessions.detail.loading_replay");
+}
+
+function RawJsonlDisclosure({ rawJsonl, actions }: { rawJsonl: RawRecords; actions?: ReactNode }) {
   const { t } = useTranslation();
   const [isRawVisible, setIsRawVisible] = useState(false);
-  const hasRawJsonl = rawJsonl.length > 0;
+  const hasRawJsonl = (Array.isArray(rawJsonl) ? rawJsonl : rawJsonl.lines).length > 0;
 
   if (!hasRawJsonl && !actions) return null;
 
@@ -190,7 +212,7 @@ function RawJsonlDisclosure({ rawJsonl, actions }: { rawJsonl: string[]; actions
       </div>
       {hasRawJsonl && isRawVisible ? (
         <pre className="max-h-80 overflow-auto rounded-lg border border-border/60 bg-surface p-3 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground">
-          {rawJsonl.join("\n")}
+          <RawRecordText records={rawJsonl} />
         </pre>
       ) : null}
     </div>
@@ -375,11 +397,12 @@ function MarkdownSourceButton({ showSource, onClick }: { showSource: boolean; on
 }
 
 function SessionMarkdown({ text, showSource, preview = text }: { text: string; showSource: boolean; preview?: string }) {
+  const cwd = useContext(SessionCwdContext);
   const source = <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground">{preview}</pre>;
 
   return (
     <SessionSearchText text={text}>
-      {showSource ? source : <Suspense fallback={source}><MarkdownContent content={preview} /></Suspense>}
+      {showSource ? source : <Suspense fallback={source}><MarkdownContent content={preview} sessionCwd={cwd} /></Suspense>}
     </SessionSearchText>
   );
 }
@@ -427,7 +450,7 @@ function TextBlock({
   );
 }
 
-function MessageItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "message" }>; tokenUsage?: TokenUsageItem; rawJsonl: string[] }) {
+function MessageItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "message" }>; tokenUsage?: TokenUsageItem; rawJsonl: RawRecords }) {
   const { t } = useTranslation();
   const isConversation = item.role === "user" || item.role === "assistant";
   const [isExpanded, setIsExpanded] = useSessionSearchExpansion(isConversation);
@@ -695,7 +718,7 @@ function NestedActivityItem({ activity }: { activity: NestedActivity }) {
   </div>;
 }
 
-function UserInputItem({ item, questions, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "toolCall" }>; questions: UserInputQuestion[]; tokenUsage?: TokenUsageItem; rawJsonl: string[] }) {
+function UserInputItem({ item, questions, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "toolCall" }>; questions: UserInputQuestion[]; tokenUsage?: TokenUsageItem; rawJsonl: RawRecords }) {
   const { t } = useTranslation();
   const [showSource, setShowSource] = useState(false);
   const answers = parseUserInputAnswers(item.output);
@@ -776,7 +799,7 @@ function WebSearchItem({
   queries: string[];
   structuredResults: WebSearchResult[] | null;
   tokenUsage?: TokenUsageItem;
-  rawJsonl: string[];
+  rawJsonl: RawRecords;
 }) {
   const { t } = useTranslation();
   const [isExpanded, setIsExpanded] = useSessionSearchExpansion();
@@ -841,7 +864,7 @@ function WebSearchItem({
   );
 }
 
-function BackgroundTerminalItem({ input, output, result, tokenUsage, rawJsonl }: { input: string; output: string | null; result?: ExecOutput | null; tokenUsage?: TokenUsageItem; rawJsonl: string[] }) {
+function BackgroundTerminalItem({ input, output, result, tokenUsage, rawJsonl }: { input: string; output: string | null; result?: ExecOutput | null; tokenUsage?: TokenUsageItem; rawJsonl: RawRecords }) {
   const { t } = useTranslation();
   const [isExpanded, setIsExpanded] = useSessionSearchExpansion();
   const waitedOnly = input.length === 0;
@@ -877,7 +900,7 @@ function BackgroundTerminalItem({ input, output, result, tokenUsage, rawJsonl }:
   );
 }
 
-function SleepItem({ activity, tokenUsage, rawJsonl }: { activity: ToolActivity; tokenUsage?: TokenUsageItem; rawJsonl: string[] }) {
+function SleepItem({ activity, tokenUsage, rawJsonl }: { activity: ToolActivity; tokenUsage?: TokenUsageItem; rawJsonl: RawRecords }) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useSessionSearchExpansion();
   const sleep = activity.sleep!;
@@ -917,7 +940,7 @@ function SleepItem({ activity, tokenUsage, rawJsonl }: { activity: ToolActivity;
   );
 }
 
-function ToolCallItem({ item, activity, tokenUsage, rawJsonl }: { activity: ToolActivity; item: Extract<ReplayItem, { kind: "toolCall" }>; tokenUsage?: TokenUsageItem; rawJsonl: string[] }) {
+function ToolCallItem({ item, activity, tokenUsage, rawJsonl }: { activity: ToolActivity; item: Extract<ReplayItem, { kind: "toolCall" }>; tokenUsage?: TokenUsageItem; rawJsonl: RawRecords }) {
   const { t } = useTranslation();
   const [isExpanded, setIsExpanded] = useSessionSearchExpansion();
   const { outerToolName, backgroundTerminalInput, userInputQuestions, webSearchQueries, webOpenReferences, webSearchResults, nestedActivities, unpairedOutputs, unparsedOutputText, retainedArguments, execArguments, argumentEntries, contentBlocks, argumentsText, displayToolName, outputText, stderrText } = activity;
@@ -1120,7 +1143,7 @@ function ToolCallItem({ item, activity, tokenUsage, rawJsonl }: { activity: Tool
   );
 }
 
-function PatchItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "patch" }>; tokenUsage?: TokenUsageItem; rawJsonl: string[] }) {
+function PatchItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "patch" }>; tokenUsage?: TokenUsageItem; rawJsonl: RawRecords }) {
   const { t } = useTranslation();
   const [isExpanded, setIsExpanded] = useSessionSearchExpansion();
   const isError = item.isError || item.success === false;
@@ -1148,7 +1171,7 @@ function PatchItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, {
   );
 }
 
-function ReasoningItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "reasoning" }>; tokenUsage?: TokenUsageItem; rawJsonl: string[] }) {
+function ReasoningItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayItem, { kind: "reasoning" }>; tokenUsage?: TokenUsageItem; rawJsonl: RawRecords }) {
   const { t } = useTranslation();
   const [showSource, setShowSource] = useState(false);
 
@@ -1164,10 +1187,11 @@ function ReasoningItem({ item, tokenUsage, rawJsonl }: { item: Extract<ReplayIte
   );
 }
 
-function TimelineItem({ item, activity, tokenUsage, rawJsonlLines }: TimelineEntry & { rawJsonlLines: string[] }) {
+function TimelineItem({ item, activity, tokenUsage, rawJsonlLines }: TimelineEntry & { rawJsonlLines: string[] | string }) {
   const { t } = useTranslation();
-  const rawJsonl = [...(item.rawJsonlLineNumbers ?? []), ...(tokenUsage?.rawJsonlLineNumbers ?? [])]
-    .flatMap((lineNumber) => rawJsonlLines[lineNumber - 1] === undefined ? [] : [rawJsonlLines[lineNumber - 1]]);
+  const lines = [...(item.rawJsonlLineNumbers ?? []), ...(tokenUsage?.rawJsonlLineNumbers ?? [])];
+  const rawJsonl = typeof rawJsonlLines === "string" ? { path: rawJsonlLines, lines }
+    : lines.flatMap((n) => rawJsonlLines[n - 1] === undefined ? [] : [rawJsonlLines[n - 1]]);
   let content: ReactNode;
 
   if (item.kind === "message") {
@@ -1201,7 +1225,7 @@ function TimelineItem({ item, activity, tokenUsage, rawJsonlLines }: TimelineEnt
   return content;
 }
 
-export const ConversationItem = memo(function ConversationItem({ block, rawJsonlLines, searchHits = [] }: { block: ConversationBlock; rawJsonlLines: string[]; searchHits?: SessionSearchHit[] }) {
+export const ConversationItem = memo(function ConversationItem({ block, rawJsonlLines, searchHits = [] }: { block: ConversationBlock; rawJsonlLines: string[] | string; searchHits?: SessionSearchHit[] }) {
   const { t } = useTranslation();
   const [userExpanded, setExpanded] = useState(false);
   const expanded = userExpanded || searchHits.length > 0;
@@ -1238,15 +1262,135 @@ export const ConversationItem = memo(function ConversationItem({ block, rawJsonl
       </div>}
     </section>
   );
+}, (before, after) => {
+  // A reused item belongs to the unchanged JSONL prefix. Only its attached
+  // token badge or search highlights may have changed.
+  if (before.searchHits !== after.searchHits) return false;
+  if (before.block === after.block) return true;
+  return before.block.kind === "item" && after.block.kind === "item"
+    && before.block.entry.item === after.block.entry.item
+    && before.block.entry.tokenUsage === after.block.entry.tokenUsage;
 });
 
-export const SessionDetailModal = memo(function SessionDetailModal({ session, isActive = true, showSessionCredits = false, onClose, onScanComplete }: SessionDetailModalProps) {
+type ReplayTurn = SessionReplayDetail["turns"][number];
+
+const TurnNavigation = memo(function TurnNavigation({ turn, index, isActive, scrollToTurn }: {
+  turn: ReplayTurn;
+  index: number;
+  isActive: boolean;
+  scrollToTurn: (key: string, position: "start" | "end") => void;
+}) {
+  const { t } = useTranslation();
+  const turnKey = `${turn.turnId}-${index}`;
+  const user = turn.userMessages.find((message) => {
+    const text = message.text.trim();
+    return text.length > 0
+      && !text.startsWith("# AGENTS.md instructions for ")
+      && !text.startsWith("<environment_context>");
+  })?.text.trim().slice(0, 600);
+  const assistant = turn.assistantMessages.findLast((message) => message.text.trim())?.text.trim().slice(0, 600);
+  return (
+    <div
+      className={`relative rounded-md ${isActive ? "bg-primary/10 text-primary before:pointer-events-none before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-primary" : "text-muted-foreground"}`}
+      aria-current={isActive ? "location" : undefined}
+    >
+      {(["start", "end"] as const).map((position) => {
+        const isStart = position === "start";
+        const preview = isStart ? user : assistant;
+        const accessiblePreview = preview ?? user;
+        const label = t(`sessions.detail.navigate_to_turn_${position}`, { id: index + 1 });
+        const DirectionIcon = isStart ? ArrowUpToLine : ArrowDownToLine;
+        return (
+          <button
+            key={position}
+            type="button"
+            className={`flex min-h-6 w-full items-center gap-1.5 px-2 text-left text-xs transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none ${isStart ? "rounded-t-md font-semibold" : "rounded-b-md"}`}
+            aria-label={`${t(`sessions.detail.navigate_to_turn_${position}`, { id: turn.turnId })}${accessiblePreview ? `: ${accessiblePreview}` : ""}`}
+            title={preview ? `${label}: ${preview}` : label}
+            onClick={() => scrollToTurn(turnKey, position)}
+          >
+            <DirectionIcon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span className={`min-w-0 truncate ${isStart && !isActive ? "text-foreground" : ""}`}>
+              {preview ?? (isStart ? t("sessions.detail.turn", { id: index + 1 }) : label)}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+});
+
+const TimelineTurn = memo(function TimelineTurn({ turnKey, turn, isExpanded, blocks, rawJsonlLines, matches, toggleTurn, turnRefs }: {
+  turnKey: string;
+  turn: ReplayTurn;
+  isExpanded: boolean;
+  blocks: ConversationBlock[];
+  rawJsonlLines: string[] | string;
+  matches?: Map<number, SessionSearchHit[]>;
+  toggleTurn: (key: string) => void;
+  turnRefs: React.RefObject<Map<string, HTMLElement>>;
+}) {
+  const { t } = useTranslation();
+  const userPreview = !isExpanded && firstUserPreview(turn);
+  const register = useCallback((element: HTMLElement | null) => {
+    if (element) turnRefs.current.set(turnKey, element);
+    else turnRefs.current.delete(turnKey);
+  }, [turnRefs, turnKey]);
+  return (
+    <section
+      ref={register}
+      className="scroll-mt-5 scroll-mb-5 rounded-xl border-2 border-border/50 p-3"
+    >
+      <button
+        type="button"
+        className={`flex w-full flex-col gap-1.5 rounded-md text-left sm:flex-row sm:items-center sm:justify-between ${DISCLOSURE_BUTTON_CLASS}`}
+        aria-expanded={isExpanded}
+        onClick={() => toggleTurn(turnKey)}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+            <MessageSquare className="h-4 w-4 text-primary" />
+            {t("sessions.detail.turn", { id: turn.turnId })}
+          </div>
+          {!isExpanded && userPreview ? (
+            <div className="mt-1 truncate text-xs text-muted-foreground">{userPreview}</div>
+          ) : null}
+          <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-muted-foreground">
+            <span className="px-1 py-0.5">{t("sessions.detail.message_count", { count: countMessages(turn) })}</span>
+            <span className="px-1 py-0.5">{t("sessions.detail.tool_count", { count: turn.toolCalls.length })}</span>
+            <span className="px-1 py-0.5">{t("sessions.detail.patch_count", { count: turn.patchResults.length })}</span>
+            <span className="px-1 py-0.5">{t("sessions.detail.error_count", { count: turn.errors.length })}</span>
+            <span className="px-1 py-0.5">{t("sessions.detail.token_event_count", { count: turn.tokenEvents.length })}</span>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
+          <span>{formatTimestamp(turn.startedAt)} · {formatDuration(turn.durationMs)}</span>
+          <span className="flex items-center gap-1 font-semibold text-foreground">
+            {isExpanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+            {isExpanded ? t("sessions.detail.collapse") : t("sessions.detail.expand")}
+          </span>
+        </div>
+      </button>
+      {isExpanded ? (
+      <div className="mt-4 space-y-3">
+        {blocks.map((block, itemIndex) => (
+          <ConversationItem key={itemIndex} block={block} rawJsonlLines={rawJsonlLines} searchHits={matches?.get(itemIndex)} />
+        ))}
+      </div>
+      ) : null}
+    </section>
+  );
+});
+
+export const SessionDetailModal = memo(function SessionDetailModal({ session, sessions, isActive = true, retainReplay = true, showSessionCredits = false, onClose, onScanComplete }: SessionDetailModalProps) {
   const { t } = useTranslation();
   const [detail, setDetail] = useState<SessionReplayDetail | null>(null);
+  const [raw, setRaw] = useState<{ path: string; text?: string; error?: string } | null>(null);
   const [agentPath, setAgentPath] = useState<string | null>(null);
   const activePath = agentPath ?? session.path;
-  const modifiedAtMs = agentPath === null ? session.modifiedAtMs : undefined;
-  const sizeBytes = agentPath === null ? session.sizeBytes : undefined;
+  const activeSession = agentPath === null ? session : sessions?.find((row) => row.path === agentPath);
+  const modifiedAtMs = activeSession?.modifiedAtMs;
+  const sizeBytes = activeSession?.sizeBytes;
   const [refreshedSession, setRefreshedSession] = useState<SessionDetailRow | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -1271,10 +1415,18 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
   const summaryRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const scrollPosition = useRef(0);
+  const searchScrollPosition = useRef(0);
   const turnNavigationScroll = useRef<{ top: number; timeout: number } | null>(null);
-  useLayoutEffect(() => {
-    if (isActive && scrollRef.current) scrollRef.current.scrollTop = scrollPosition.current;
-  }, [isActive]);
+  const savedTurns = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (retainReplay) return;
+    requestGeneration.current++;
+    if (detail) savedTurns.current = new Set(detail.turns.map((turn, index) => `${turn.turnId}-${index}`));
+    setDetail(null);
+    setRaw(null);
+    setSearch(null);
+    searchScrollPosition.current = scrollPosition.current;
+  }, [retainReplay]);
   useLayoutEffect(() => clearTurnNavigationScroll, [activePath, activeTab, isActive]);
   const turnRefs = useRef(new Map<string, HTMLElement>());
   const creditSession = refreshedSession?.path === activePath ? refreshedSession : activePath === session.path ? session : null;
@@ -1308,11 +1460,14 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
   }, [isActive]);
 
   function updateDetail(previous: SessionReplayDetail | null, next: SessionReplayDetail) {
-    const previousKeys = new Set(previous?.turns.map((turn, index) => `${turn.turnId}-${index}`));
+    // Search-expanded content can briefly collapse while the new log is indexed.
+    if (search?.hit) searchScrollPosition.current = scrollRef.current?.scrollTop ?? scrollPosition.current;
+    const previousKeys = savedTurns.current ?? new Set(previous?.turns.map((turn, index) => `${turn.turnId}-${index}`));
+    savedTurns.current = null;
     const nextKeys = next.turns.map((turn, index) => `${turn.turnId}-${index}`);
     setExpandedTurns((current) => new Set(nextKeys.filter((key) => !previousKeys.has(key) || current.has(key))));
     setActiveTurnKey((current) => current && nextKeys.includes(current) ? current : nextKeys[0] ?? null);
-    setDetail(previous?.rawJsonl === next.rawJsonl ? { ...next, turns: previous.turns } : next);
+    setDetail(next);
   }
 
   const replayIsCurrent = useEffectEvent(() => detail?.path === activePath
@@ -1327,7 +1482,7 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
     setError(null);
     if (replayIsCurrent()) return;
     loadingGeneration.current = generation;
-    void fetchSessionDetail(activePath).then((data) => {
+    void fetchSessionDetail(activePath, detail).then((data) => {
       if (generation === requestGeneration.current) applyFetchedDetail(data);
     }).catch((err) => {
       if (generation === requestGeneration.current) setError(err instanceof Error ? err.message : String(err));
@@ -1404,24 +1559,34 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
   });
   const threadName = detail ? detail.threadName : session.threadName;
   const displayedSessionId = cleanSessionId(detail?.sessionId ?? session.sessionId);
-  const rawPreview = useMemo(() => detail ? buildRawPreview(detail.rawJsonl) : "", [detail]);
-  const rawJsonlLines = useMemo(() => detail?.rawJsonl.split("\n") ?? [], [detail?.rawJsonl]);
+  const rawDetail = activeTab === "raw" && retainReplay ? detail : null;
+  useEffect(() => {
+    if (!rawDetail) {
+      setRaw(null);
+      return;
+    }
+    let current = true;
+    const path = rawDetail.path;
+    void fetchSessionRaw(path).then(
+      (text) => { if (current) setRaw({ path, text }); },
+      (error) => { if (current) setRaw({ path, error: String(error) }); },
+    );
+    return () => { current = false; };
+  }, [rawDetail]);
+  const rawText = rawDetail && raw?.path === rawDetail.path ? raw.text : undefined;
+  const contentReady = !!detail && (activeTab === "timeline" || rawText !== undefined);
+  useLayoutEffect(() => {
+    if (isActive && contentReady && scrollRef.current) scrollRef.current.scrollTop = scrollPosition.current;
+  }, [isActive, contentReady]);
+  const rawPreview = useMemo(() => rawText ? buildRawPreview(rawText) : "", [rawText]);
+  const rawLineCount = useMemo(() => {
+    if (!rawText) return 0;
+    let count = 1;
+    for (let i = rawText.indexOf("\n"); i !== -1; i = rawText.indexOf("\n", i + 1)) count++;
+    return count;
+  }, [rawText]);
   const conversation = useMemo(() => detail ? buildSessionConversation(detail.turns) : [], [detail?.turns]);
-  const turnPreviews = useMemo(() => detail?.turns.map(firstUserPreview) ?? [], [detail?.turns]);
-  const navigationPreviews = useMemo(() => detail?.turns.map((turn) => {
-    const user = turn.userMessages.find((message) => {
-      const text = message.text.trim();
-      return text.length > 0
-        && !text.startsWith("# AGENTS.md instructions for ")
-        && !text.startsWith("<environment_context>");
-    });
-    const assistant = turn.assistantMessages.findLast((message) => message.text.trim());
-    return {
-      user: user?.text.trim().slice(0, 600),
-      assistant: assistant?.text.trim().slice(0, 600),
-    };
-  }) ?? [], [detail?.turns]);
-  const searchDocument = useMemo(() => detail ? { turns: detail.turns, rawJsonl: detail.rawJsonl } : null, [detail?.turns, detail?.rawJsonl]);
+  const searchDocument = useMemo(() => detail && contentReady ? { turns: detail.turns, rawJsonl: rawText ?? "" } : null, [detail?.turns, rawText, contentReady]);
   const searchResult = showSearch && search?.active && search.source === searchDocument && search.scope === activeTab ? search : null;
   const searchHit = searchResult?.hit;
   const searchMatches = useMemo(() => {
@@ -1437,7 +1602,13 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
   }, [searchResult?.matches]);
 
   const revealSearchHit = useEffectEvent(() => {
-    if (!isActive || !searchHit) return;
+    if (!searchHit) return;
+    if (searchResult?.preserveScroll) {
+      scrollPosition.current = searchScrollPosition.current;
+      if (isActive && scrollRef.current) scrollRef.current.scrollTop = scrollPosition.current;
+      return;
+    }
+    if (!isActive) return;
     if (detail && searchHit.turnIndex >= 0) {
       setActiveTurnKey(`${detail.turns[searchHit.turnIndex].turnId}-${searchHit.turnIndex}`);
     }
@@ -1457,8 +1628,8 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
   }
 
   async function copyRawJsonl() {
-    if (!detail) return;
-    await navigator.clipboard?.writeText(detail.rawJsonl);
+    if (rawText === undefined) return;
+    await navigator.clipboard?.writeText(rawText);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
   }
@@ -1470,7 +1641,7 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
     window.setTimeout(() => setCopiedProjectPath((current) => current === path ? null : current), 1400);
   }
 
-  function toggleTurn(key: string) {
+  const toggleTurn = useCallback((key: string) => {
     setExpandedTurns((current) => {
       const next = new Set(current);
       if (next.has(key)) {
@@ -1480,7 +1651,7 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
       }
       return next;
     });
-  }
+  }, []);
 
   function closeSearch() {
     flushSync(() => {
@@ -1519,9 +1690,9 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
     turnNavigationScroll.current = { top, timeout };
   }
 
-  function scrollToTurn(key: string, position: "start" | "end") {
-    if (position === "end" && !expandedTurns.has(key)) {
-      flushSync(() => setExpandedTurns((current) => new Set(current).add(key)));
+  const scrollToTurn = useCallback((key: string, position: "start" | "end") => {
+    if (position === "end") {
+      flushSync(() => setExpandedTurns((current) => current.has(key) ? current : new Set(current).add(key)));
     }
     setActiveTurnKey(key);
     const scroll = scrollRef.current;
@@ -1537,7 +1708,7 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
     watchTurnNavigationScroll(scroll, top);
     // scrollIntoView also scrolls overflow-hidden ancestors, moving the title bar offscreen.
     scroll.scrollTo({ top, behavior: "smooth" });
-  }
+  }, []);
 
   return (
     <div
@@ -1678,13 +1849,13 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
         </header>
 
         <div className="relative flex min-h-0 flex-1 flex-col">
-        {searchDocument && showSearch ? <SessionSearchToolbar id={isActive ? "session-detail-search" : undefined} ref={searchRef} detail={searchDocument} scope={activeTab} onChange={setSearch} onClose={closeSearch} /> : null}
+        {showSearch ? <SessionSearchToolbar id={isActive ? "session-detail-search" : undefined} ref={searchRef} detail={searchDocument} scope={activeTab} onChange={setSearch} onClose={closeSearch} /> : null}
         <div
           ref={scrollRef}
           data-testid="session-detail-scroll"
           className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-background [overflow-anchor:none]"
           onScroll={(event) => {
-            if (!isActive) return;
+            if (!isActive || !contentReady) return;
             const scrollTop = event.currentTarget.scrollTop;
             scrollPosition.current = scrollTop;
             if (!isScrolled && scrollTop > 12) {
@@ -1729,99 +1900,26 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
                   <div className="space-y-1">
                     {detail.turns.map((turn, index) => {
                       const turnKey = `${turn.turnId}-${index}`;
-                      const { user, assistant } = navigationPreviews[index];
-                      const isActive = activeTurnKey === turnKey;
-                      return (
-                        <div
-                          key={turnKey}
-                          className={`relative rounded-md ${isActive ? "bg-primary/10 text-primary before:pointer-events-none before:absolute before:inset-y-1.5 before:left-0 before:w-0.5 before:rounded-full before:bg-primary" : "text-muted-foreground"}`}
-                          aria-current={isActive ? "location" : undefined}
-                        >
-                          {(["start", "end"] as const).map((position) => {
-                            const isStart = position === "start";
-                            const preview = isStart ? user : assistant;
-                            const accessiblePreview = preview ?? user;
-                            const label = t(`sessions.detail.navigate_to_turn_${position}`, { id: index + 1 });
-                            const DirectionIcon = isStart ? ArrowUpToLine : ArrowDownToLine;
-                            return (
-                              <button
-                                key={position}
-                                type="button"
-                                className={`flex min-h-6 w-full items-center gap-1.5 px-2 text-left text-xs transition-colors hover:bg-primary/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none ${isStart ? "rounded-t-md font-semibold" : "rounded-b-md"}`}
-                                aria-label={`${t(`sessions.detail.navigate_to_turn_${position}`, { id: turn.turnId })}${accessiblePreview ? `: ${accessiblePreview}` : ""}`}
-                                title={preview ? `${label}: ${preview}` : label}
-                                onClick={() => scrollToTurn(turnKey, position)}
-                              >
-                                <DirectionIcon aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
-                                <span className={`min-w-0 truncate ${isStart && !isActive ? "text-foreground" : ""}`}>
-                                  {preview ?? (isStart ? t("sessions.detail.turn", { id: index + 1 }) : label)}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      );
+                      return <TurnNavigation key={turnKey} turn={turn} index={index} isActive={activeTurnKey === turnKey} scrollToTurn={scrollToTurn} />;
                     })}
                   </div>
                 </div>
               </nav>
               <div className="min-w-0 max-w-5xl flex-1 space-y-5">
               <AgentHierarchy agents={detail.agents ?? []} activePath={detail.path} onSelect={selectAgent} />
+              <SessionCwdContext value={detail.summary.cwd}>
               {detail.turns.map((turn, index) => {
                 const turnKey = `${turn.turnId}-${index}`;
                 const isExpanded = expandedTurns.has(turnKey) || searchMatches.has(index);
-                const userPreview = turnPreviews[index];
-                return (
-                <section
-                  key={turnKey}
-                  ref={(element) => {
-                    if (element) turnRefs.current.set(turnKey, element);
-                    else turnRefs.current.delete(turnKey);
-                  }}
-                  className="scroll-mt-5 scroll-mb-5 rounded-xl border-2 border-border/50 p-3"
-                >
-                  <button
-                    type="button"
-                    className={`flex w-full flex-col gap-1.5 rounded-md text-left sm:flex-row sm:items-center sm:justify-between ${DISCLOSURE_BUTTON_CLASS}`}
-                    aria-expanded={isExpanded}
-                    onClick={() => toggleTurn(turnKey)}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-                        <MessageSquare className="h-4 w-4 text-primary" />
-                        {t("sessions.detail.turn", { id: turn.turnId })}
-                      </div>
-                      {!isExpanded && userPreview ? (
-                        <div className="mt-1 truncate text-xs text-muted-foreground">{userPreview}</div>
-                      ) : null}
-                      <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-muted-foreground">
-                        <span className="px-1 py-0.5">{t("sessions.detail.message_count", { count: countMessages(turn) })}</span>
-                        <span className="px-1 py-0.5">{t("sessions.detail.tool_count", { count: turn.toolCalls.length })}</span>
-                        <span className="px-1 py-0.5">{t("sessions.detail.patch_count", { count: turn.patchResults.length })}</span>
-                        <span className="px-1 py-0.5">{t("sessions.detail.error_count", { count: turn.errors.length })}</span>
-                        <span className="px-1 py-0.5">{t("sessions.detail.token_event_count", { count: turn.tokenEvents.length })}</span>
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-3 text-xs text-muted-foreground">
-                      <span>{formatTimestamp(turn.startedAt)} · {formatDuration(turn.durationMs)}</span>
-                      <span className="flex items-center gap-1 font-semibold text-foreground">
-                        {isExpanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-                        {isExpanded ? t("sessions.detail.collapse") : t("sessions.detail.expand")}
-                      </span>
-                    </div>
-                  </button>
-                  {isExpanded ? (
-                  <div className="mt-4 space-y-3">
-                    {conversation[index].map((block, itemIndex) => (
-                      <ConversationItem key={itemIndex} block={block} rawJsonlLines={rawJsonlLines} searchHits={searchMatches.get(index)?.get(itemIndex)} />
-                    ))}
-                  </div>
-                  ) : null}
-                </section>
-                );
+                return <TimelineTurn key={turnKey} turnKey={turnKey} turn={turn} blocks={conversation[index]}
+                  isExpanded={isExpanded} toggleTurn={toggleTurn} turnRefs={turnRefs}
+                  rawJsonlLines={detail.path} matches={searchMatches.get(index)} />;
               })}
+              </SessionCwdContext>
               </div>
             </div>
+          ) : rawText === undefined ? (
+            <p className="text-sm text-muted-foreground">{raw?.error ?? t("sessions.detail.loading_replay")}</p>
           ) : (
             <div className="mx-auto flex h-full max-w-6xl flex-col gap-3">
               <div className="flex flex-col gap-3 rounded-lg border border-border/60 bg-surface p-4 sm:flex-row sm:items-center sm:justify-between">
@@ -1830,12 +1928,12 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
                   <div className="text-xs text-muted-foreground">
                     {t("sessions.detail.raw_metadata", {
                       size: formatBytes(detail.sizeBytes),
-                      lines: formatNumber(detail.rawJsonl ? detail.rawJsonl.split("\n").length : 0),
+                      lines: formatNumber(rawLineCount),
                     })}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  {!showFullRaw && detail.rawJsonl !== rawPreview ? (
+                  {!showFullRaw && rawText !== rawPreview ? (
                     <Button type="button" variant="secondary" size="sm" onClick={() => setShowFullRaw(true)}>
                       {t("sessions.detail.show_full_raw")}
                     </Button>
@@ -1851,7 +1949,7 @@ export const SessionDetailModal = memo(function SessionDetailModal({ session, is
                 </div>
               </div>
               <pre className="min-h-[60vh] whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-surface p-4 font-mono text-xs leading-relaxed text-foreground">
-                <SessionSearchContext value={searchResult?.matches ?? []}><SessionSearchText text={detail.rawJsonl} full={showFullRaw}>{showFullRaw ? detail.rawJsonl : rawPreview}</SessionSearchText></SessionSearchContext>
+                <SessionSearchContext value={searchResult?.matches ?? []}><SessionSearchText text={rawText} full={showFullRaw}>{showFullRaw ? rawText : rawPreview}</SessionSearchText></SessionSearchContext>
               </pre>
             </div>
           )}

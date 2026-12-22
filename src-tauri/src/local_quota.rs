@@ -2,7 +2,7 @@ use crate::{
     codex_accounts::{native, Identity},
     codex_environment::{selected_codex_environment, CodexRuntime},
     scanner::{extract_quota_snapshots, quota_rate_limits},
-    session_file::{is_session_file, open_session_file},
+    session_file::{is_session_file, open_session_file, FileId},
     types::CodexLimitWindow,
 };
 use chrono::{DateTime, Utc};
@@ -29,7 +29,7 @@ pub(crate) const UPDATED: &str = "codex-local-quota-updated";
 #[derive(Clone, PartialEq, Eq)]
 struct Binding {
     home: PathBuf,
-    identity: Identity,
+    identity: Option<Identity>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -52,6 +52,8 @@ struct Observation {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalQuotaSnapshot {
     enabled: bool,
+    scope_id: Option<DateTime<Utc>>,
+    revision: u64,
     session: Option<Observation>,
     weekly: Option<Observation>,
 }
@@ -86,6 +88,7 @@ impl LocalQuotaSnapshot {
 struct State {
     scope: Option<Scope>,
     quota: LocalQuotaSnapshot,
+    pending_sessions: HashSet<PathBuf>,
 }
 
 pub(crate) struct LocalQuota {
@@ -102,7 +105,9 @@ impl LocalQuota {
     pub fn snapshot(&self, home: &Path, identity: Option<&Identity>) -> LocalQuotaSnapshot {
         let state = self.state.lock().unwrap();
         if !state.scope.as_ref().is_some_and(|scope| {
-            scope.binding.home == home && identity == Some(&scope.binding.identity)
+            identity.is_some()
+                && scope.binding.home == home
+                && identity == scope.binding.identity.as_ref()
         }) {
             return LocalQuotaSnapshot::default();
         }
@@ -113,7 +118,16 @@ impl LocalQuota {
     }
 
     pub fn is_active(&self) -> bool {
-        self.state.lock().unwrap().scope.is_some()
+        self.state
+            .lock()
+            .unwrap()
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.binding.identity.is_some())
+    }
+
+    pub fn take_pending_sessions(&self) -> HashSet<PathBuf> {
+        std::mem::take(&mut self.state.lock().unwrap().pending_sessions)
     }
 
     pub fn auth_changed(&self) {
@@ -123,29 +137,43 @@ impl LocalQuota {
     fn sync_scope(&self) -> (Option<Scope>, bool) {
         let mut state = self.state.lock().unwrap();
         let environment = selected_codex_environment();
-        let binding = native::snapshot(&environment)
+        let identity = native::snapshot(&environment)
             .ok()
             .and_then(|snapshot| {
                 crate::codex_accounts::snapshot_chatgpt_identity(&snapshot)
                     .ok()
                     .flatten()
             })
-            .filter(|_| selected_codex_environment() == environment)
-            .map(|identity| Binding {
-                home: environment.home,
-                identity,
-            });
+            .filter(|_| selected_codex_environment() == environment);
+        // Session logs are local even when there is no ChatGPT quota to observe.
+        let binding = Binding {
+            home: environment.home,
+            identity,
+        };
 
-        if state.scope.as_ref().map(|scope| &scope.binding) == binding.as_ref() {
+        if state.scope.as_ref().map(|scope| &scope.binding) == Some(&binding) {
             return (state.scope.clone(), false);
         }
-        let cleared = state.scope.is_some();
-        state.quota = LocalQuotaSnapshot::default();
-        state.scope = binding.map(|binding| Scope {
-            binding,
-            since: Utc::now(),
-        });
-        (state.scope.clone(), cleared)
+        let changed = binding.identity.is_some()
+            || state
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.binding.identity.is_some());
+        if state
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.binding.home != binding.home)
+        {
+            state.pending_sessions.clear();
+        }
+        let since = Utc::now();
+        state.quota = LocalQuotaSnapshot {
+            scope_id: Some(since),
+            enabled: binding.identity.is_some(),
+            ..Default::default()
+        };
+        state.scope = Some(Scope { binding, since });
+        (state.scope.clone(), changed)
     }
 
     pub fn run(&self, app: tauri::AppHandle) {
@@ -154,8 +182,8 @@ impl LocalQuota {
         loop {
             let scope = if last_check.is_none_or(|check| check.elapsed() >= FALLBACK_INTERVAL) {
                 last_check = Some(Instant::now());
-                let (scope, cleared) = self.sync_scope();
-                if cleared {
+                let (scope, binding_changed) = self.sync_scope();
+                if binding_changed {
                     let _ = app.emit(UPDATED, ());
                 }
                 scope
@@ -171,14 +199,28 @@ impl LocalQuota {
                 logs = Some(Logs::new(scope));
             }
             let logs = logs.as_mut().unwrap();
-            let samples = logs.read_changes();
+            let (samples, paths) = logs.read_changes();
+            if !paths.is_empty() {
+                let mut state = self.state.lock().unwrap();
+                if state.scope.as_ref() == Some(&logs.scope) {
+                    let notify = state.pending_sessions.is_empty();
+                    state.pending_sessions.extend(paths);
+                    drop(state);
+                    if notify {
+                        let _ = app.emit("session-logs-changed", ());
+                    }
+                }
+            }
             if samples.session.is_none() && samples.weekly.is_none() {
                 continue;
             }
-            let (active, cleared) = self.sync_scope();
-            let changed = active.as_ref() == Some(&logs.scope) && {
+            let (active, binding_changed) = self.sync_scope();
+            if binding_changed {
+                let _ = app.emit(UPDATED, ());
+            }
+            if active.as_ref() == Some(&logs.scope) {
                 let mut state = self.state.lock().unwrap();
-                state.scope.as_ref() == active.as_ref()
+                if state.scope.as_ref() == active.as_ref()
                     && state.quota.merge(samples, |label, sample| {
                         let percent = sample.window.remaining_percent.round();
                         log::info!(
@@ -186,29 +228,13 @@ impl LocalQuota {
                             sample.source.display()
                         );
                     })
-            };
-            if changed || cleared {
-                let _ = app.emit(UPDATED, ());
+                {
+                    state.quota.revision += 1;
+                    let snapshot = state.quota.clone();
+                    drop(state);
+                    let _ = app.emit_to("main", UPDATED, snapshot);
+                }
             }
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct FileId {
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    inode: (u64, u64),
-}
-
-impl FileId {
-    fn new(metadata: &Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            created: metadata.created().ok(),
-            #[cfg(unix)]
-            inode: (metadata.dev(), metadata.ino()),
         }
     }
 }
@@ -245,6 +271,7 @@ struct Logs {
     files: HashMap<PathBuf, (FileStamp, Cursor)>,
     retries: HashMap<PathBuf, u8>,
     last_metadata_check: Option<Instant>,
+    polled: HashMap<PathBuf, FileStamp>,
 }
 
 impl Logs {
@@ -266,10 +293,12 @@ impl Logs {
             files: HashMap::new(),
             retries: HashMap::new(),
             last_metadata_check: None,
+            polled: HashMap::new(),
         }
     }
 
-    fn read_changes(&mut self) -> LocalQuotaSnapshot {
+    fn read_changes(&mut self) -> (LocalQuotaSnapshot, Vec<PathBuf>) {
+        let mut changed = Vec::new();
         let mut paths = HashSet::new();
         for directory in LOG_DIRS {
             let root = self.home.join(directory);
@@ -285,6 +314,7 @@ impl Logs {
                     let _ = watcher.unwatch(&root);
                 }
                 self.files.retain(|path, _| !path.starts_with(&root));
+                self.polled.retain(|path, _| !path.starts_with(&root));
             }
             if let Some(id) = id {
                 if let Some(watcher) = self.watcher.as_mut() {
@@ -299,12 +329,11 @@ impl Logs {
         }
 
         thread::sleep(BATCH_INTERVAL);
+        let mut directories = HashSet::new();
         for event in self.events.try_iter().take(1024) {
             match event {
                 Ok(event) if event.need_rescan() => {
-                    for root in self.roots.keys() {
-                        self.find_recent(root, &mut paths);
-                    }
+                    directories.extend(self.roots.keys().cloned());
                 }
                 Ok(event) if !event.kind.is_access() => {
                     for path in event.paths {
@@ -324,7 +353,7 @@ impl Logs {
                             || event.kind.is_other())
                             && path.is_dir()
                         {
-                            self.find_recent(&path, &mut paths);
+                            directories.insert(path);
                         } else if event.kind.is_remove() {
                             self.files.retain(|file, _| !file.starts_with(&path));
                         }
@@ -348,13 +377,17 @@ impl Logs {
                 .last_metadata_check
                 .is_none_or(|last| last.elapsed() >= FALLBACK_INTERVAL)
         {
-            for root in self.roots.keys() {
-                self.find_recent(root, &mut paths);
-            }
-            if self.watcher.is_none() {
+            if self.watcher.is_some() {
+                self.poll_changes(&mut paths, &mut directories);
+            } else {
+                directories.extend(self.roots.keys().cloned());
                 self.files.retain(|path, _| path.is_file());
             }
             self.last_metadata_check = Some(Instant::now());
+        }
+
+        for directory in directories {
+            self.find_recent(&directory, &mut paths);
         }
 
         let mut jobs = std::mem::take(&mut self.retries);
@@ -363,12 +396,15 @@ impl Logs {
         }
         let mut samples = LocalQuotaSnapshot::default();
         for (path, attempts) in jobs {
-            match self.read_file(&path, attempts > 0) {
+            match self.read_file(&path, attempts > 0, &mut changed) {
                 Ok(latest) => {
                     samples.merge(latest, |_, _| {});
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     self.files.remove(&path);
+                    if let Ok(relative) = path.strip_prefix(&self.home) {
+                        changed.push(self.scope.binding.home.join(relative));
+                    }
                 }
                 Err(_) if attempts > 0 => {
                     self.retries.insert(path, attempts - 1);
@@ -376,35 +412,79 @@ impl Logs {
                 Err(_) => {}
             }
         }
-        samples
+        (samples, changed)
     }
 
-    fn find_recent(&self, directory: &Path, paths: &mut HashSet<PathBuf>) {
+    // Directory timestamps detect new open files. Existing plain rollouts can
+    // resume in any date folder, but cold compressed history needs no polling.
+    fn poll_changes(&mut self, paths: &mut HashSet<PathBuf>, directories: &mut HashSet<PathBuf>) {
+        self.polled.retain(|path, stamp| {
+            let metadata = match fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if is_session_file(path) {
+                        paths.insert(path.clone());
+                    }
+                    return false;
+                }
+                Err(_) => return true,
+            };
+            let latest = FileStamp::new(&metadata);
+            if *stamp != latest {
+                *stamp = latest;
+                if metadata.is_dir() {
+                    directories.insert(path.clone());
+                } else if metadata.is_file() {
+                    paths.insert(path.clone());
+                }
+            }
+            true
+        });
+    }
+
+    fn find_recent(&mut self, directory: &Path, paths: &mut HashSet<PathBuf>) {
+        let poll = cfg!(target_os = "macos") && self.watcher.is_some();
         for entry in WalkDir::new(directory).into_iter().filter_map(Result::ok) {
-            if entry.file_type().is_file()
-                && is_session_file(entry.path())
-                && entry.metadata().ok().is_some_and(|metadata| {
-                    metadata
-                        .modified()
-                        .ok()
-                        .is_some_and(|modified| DateTime::<Utc>::from(modified) >= self.scope.since)
-                        && self
-                            .files
-                            .get(entry.path())
-                            .is_none_or(|(stamp, _)| *stamp != FileStamp::new(&metadata))
-                })
+            let file = entry.file_type().is_file() && is_session_file(entry.path());
+            if !file && !(poll && entry.file_type().is_dir()) {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let stamp = FileStamp::new(&metadata);
+            if file
+                && stamp
+                    .modified
+                    .is_some_and(|time| DateTime::<Utc>::from(time) >= self.scope.since)
+                && self
+                    .files
+                    .get(entry.path())
+                    .is_none_or(|(old, _)| *old != stamp)
             {
-                paths.insert(entry.into_path());
+                paths.insert(entry.path().to_path_buf());
+            }
+            if poll && (!file || entry.path().extension().is_some_and(|ext| ext == "jsonl")) {
+                self.polled.insert(entry.into_path(), stamp);
             }
         }
     }
 
-    fn read_file(&mut self, path: &Path, retry: bool) -> io::Result<LocalQuotaSnapshot> {
+    fn read_file(
+        &mut self,
+        path: &Path,
+        retry: bool,
+        changed: &mut Vec<PathBuf>,
+    ) -> io::Result<LocalQuotaSnapshot> {
         let metadata = fs::symlink_metadata(path)?;
         if !metadata.is_file() {
             return Ok(LocalQuotaSnapshot::default());
         }
         let stamp = FileStamp::new(&metadata);
+        if cfg!(target_os = "macos") && self.watcher.is_some() {
+            self.polled
+                .insert(path.to_path_buf(), FileStamp::new(&metadata));
+        }
         let compressed = path.extension().is_some_and(|extension| extension == "zst");
         let mut cursor = Cursor::default();
         if let Some((previous, saved)) = self.files.get(path) {
@@ -420,6 +500,11 @@ impl Logs {
         }
 
         let source = path.strip_prefix(&self.home).unwrap_or(path);
+        changed.push(self.scope.binding.home.join(source));
+        if self.scope.binding.identity.is_none() {
+            self.files.insert(path.to_path_buf(), (stamp, cursor));
+            return Ok(LocalQuotaSnapshot::default());
+        }
         let result = if compressed {
             open_session_file(path)
                 .and_then(|mut reader| self.read_records(&mut reader, &mut cursor, true, source))
@@ -468,7 +553,9 @@ impl Logs {
             };
             let payload = &entry["payload"];
             if entry["type"] == "session_meta" {
-                let identity = &self.scope.binding.identity;
+                let Some(identity) = &self.scope.binding.identity else {
+                    continue;
+                };
                 cursor.verified = payload["creator_user_id"].as_str() == Some(&identity.user_id)
                     && payload["creator_account_id"].as_str() == Some(&identity.workspace_id)
                     && payload["model_provider"]
@@ -533,5 +620,49 @@ impl Logs {
         } else {
             samples
         })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polling_finds_resumed_and_new_rollouts_without_checking_cold_archives() {
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&home).unwrap();
+        let plain = home.join("old.jsonl");
+        let compressed = home.join("old.jsonl.zst");
+        fs::write(&plain, "{}\n").unwrap();
+        fs::write(&compressed, []).unwrap();
+        let mut logs = Logs::new(Scope {
+            binding: Binding {
+                home: home.clone(),
+                identity: None,
+            },
+            since: Utc::now(),
+        });
+        logs.find_recent(&home, &mut HashSet::new());
+        assert!(logs.polled.contains_key(&plain));
+        assert!(!logs.polled.contains_key(&compressed));
+        fs::write(&plain, "{}\n{}\n").unwrap();
+        let new_dir = home.join("today");
+        fs::create_dir(&new_dir).unwrap();
+        let new_file = new_dir.join("live.jsonl");
+        fs::write(&new_file, "{}\n").unwrap();
+
+        let mut paths = HashSet::new();
+        let mut directories = HashSet::new();
+        logs.poll_changes(&mut paths, &mut directories);
+        assert!(paths.contains(&plain));
+        assert!(directories.contains(&home));
+        for directory in directories {
+            logs.find_recent(&directory, &mut paths);
+        }
+        assert!(logs.polled.contains_key(&new_file));
+        paths.clear();
+        logs.poll_changes(&mut paths, &mut HashSet::new());
+        assert!(paths.is_empty());
+        fs::remove_dir_all(home).unwrap();
     }
 }

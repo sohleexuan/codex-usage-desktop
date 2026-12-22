@@ -395,6 +395,7 @@ pub struct CodexResetAnnouncement {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageRefreshResponse {
+    pub window_hidden: bool,
     pub scan: ScanResponse,
     pub limits: Option<CodexLimitsResponse>,
     pub limits_error: Option<String>,
@@ -695,6 +696,7 @@ pub struct SessionReplayDetail {
     pub thread_name: Option<String>,
     pub modified_at_ms: i64,
     pub size_bytes: i64,
+    #[serde(skip)]
     pub raw_jsonl: String,
     pub agents: Vec<SessionReplayAgent>,
     pub summary: SessionReplaySummary,

@@ -20,6 +20,11 @@
   <a href="https://github.com/itvincent-git/codex-usage-desktop/releases/latest/download/codex-usage-desktop-macos-x64.dmg"><img src="docs/download-macos-x64.svg" alt="Für Mac mit Intel herunterladen"></a>
 </p>
 
+<p align="center">
+  <a href="https://github.com/itvincent-git/codex-usage-desktop/releases/latest"><img src="https://img.shields.io/github/v/release/itvincent-git/codex-usage-desktop?style=flat-square&amp;label=release" alt="Neueste Veröffentlichung"></a>
+  <a href="https://github.com/itvincent-git/codex-usage-desktop/releases"><img src="https://img.shields.io/github/downloads/itvincent-git/codex-usage-desktop/total?style=flat-square&amp;logo=github" alt="GitHub-Release-Downloads insgesamt"></a>
+</p>
+
 <p align="center"><strong>Kein API-Schlüssel erforderlich.</strong> Ihre Sitzungsprotokolle bleiben auf Ihrem Gerät.</p>
 
 <p align="center">

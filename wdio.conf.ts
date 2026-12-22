@@ -22,7 +22,49 @@ let updatesFixture: Server | undefined;
 export const config: WebdriverIO.Config = {
   async onPrepare() {
     const buildArgs = ["test:e2e:build"];
-    if (process.env.CODEX_USAGE_PERF_FIXTURE) {
+    if (process.argv.some((arg) => arg.includes("release-notes.spec.ts"))) {
+      archivedSessionsHome = mkdtempSync(join(tmpdir(), "codex-release-notes-e2e-"));
+      process.env.CODEX_HOME = join(archivedSessionsHome, "codex");
+      process.env.CODEX_USAGE_TEST_DATA_DIR = join(archivedSessionsHome, "app-data");
+      mkdirSync(process.env.CODEX_USAGE_TEST_DATA_DIR);
+      const { renderGitHubRelease } = createRequire(import.meta.url)("./scripts/release-notes.cjs");
+      const notes = [
+        "### Features", "", "- **accounts** Quota reset times now show in your local time", "",
+        "### Bug Fixes", "", "- **updater** Updates can be checked again after a failed request", "",
+        "### Performance", "", "- **sessions** Large sessions open faster",
+      ].join("\n");
+      writeFileSync(join(process.env.CODEX_USAGE_TEST_DATA_DIR, "update-check.e2e.json"), JSON.stringify({
+        app_version: tauriConfig.version,
+        next_check_at_ms: Date.now() + 24 * 60 * 60 * 1000,
+        result: {
+          hasUpdate: true,
+          currentVersion: tauriConfig.version,
+          latestVersion: "999.0.0",
+          latestTag: "app-v999.0.0",
+          releaseName: "v999.0.0",
+          releaseNotes: renderGitHubRelease(notes, "app-v999.0.0", `app-v${tauriConfig.version}`,
+            "https://github.com/itvincent-git/codex-usage-desktop"),
+          releaseUrl: "https://github.com/itvincent-git/codex-usage-desktop/releases/tag/app-v999.0.0",
+        },
+      }));
+      buildArgs.push("--config", JSON.stringify({ identifier: "com.codexusage.desktop.e2e.releasenotes" }));
+    } else if (process.argv.some((arg) => arg.includes("model-providers.spec.ts"))) {
+      archivedSessionsHome = mkdtempSync(join(tmpdir(), "codex-model-providers-e2e-"));
+      process.env.CODEX_HOME = join(archivedSessionsHome, "codex");
+      process.env.CODEX_USAGE_TEST_DATA_DIR = join(archivedSessionsHome, "app-data");
+      mkdirSync(process.env.CODEX_HOME);
+      mkdirSync(process.env.CODEX_USAGE_TEST_DATA_DIR);
+      const providers = ["azure", "openrouter", "openai", "anthropic", "gemini", "deepseek"];
+      writeFileSync(join(process.env.CODEX_USAGE_TEST_DATA_DIR, "codex-pricing-cache.json"), JSON.stringify({
+        version: 2,
+        is_complete: true,
+        last_successful_refresh_at: Math.floor(Date.now() / 1000),
+        pricing: Object.fromEntries(providers.map((provider) => [`${provider}/test-model`, {
+          litellm_provider: provider, mode: "chat", input_cost_per_token: 0.000001, output_cost_per_token: 0.000002,
+        }])),
+      }));
+      buildArgs.push("--config", JSON.stringify({ identifier: "com.codexusage.desktop.e2e.modelproviders" }));
+    } else if (process.env.CODEX_USAGE_PERF_FIXTURE) {
       process.env.CODEX_HOME = join(process.env.CODEX_USAGE_PERF_FIXTURE, "codex");
       process.env.CODEX_USAGE_TEST_DATA_DIR = join(process.env.CODEX_USAGE_PERF_FIXTURE, "app-data");
       buildArgs.push("--config", JSON.stringify({ identifier: "com.codexusage.desktop.e2e.sessionperf" }));
@@ -36,10 +78,13 @@ export const config: WebdriverIO.Config = {
       writeFileSync(join(process.env.CODEX_USAGE_TEST_DATA_DIR, "codex-usage-desktop.db-wal"), "startup wal fixture");
       writeFileSync(join(process.env.CODEX_USAGE_TEST_DATA_DIR, "codex-usage-desktop.rebuild-on-start"), "");
       buildArgs.push("--config", JSON.stringify({ identifier: "com.codexusage.desktop.e2e.recovery" }));
-    } else if (process.argv.some((arg) => arg.includes("codex-accounts.spec.ts") || arg.includes("codex-api-keys.spec.ts") || arg.includes("sidebar-quota-accounts.spec.ts") || arg.includes("sidebar-quota-activation.spec.ts") || arg.includes("sidebar-quota-local.spec.ts"))) {
+    } else if (process.argv.some((arg) => arg.includes("codex-accounts.spec.ts") || arg.includes("codex-requirements.spec.ts") || arg.includes("codex-api-keys.spec.ts") || arg.includes("sidebar-quota-accounts.spec.ts") || arg.includes("sidebar-quota-activation.spec.ts") || arg.includes("sidebar-quota-local.spec.ts"))) {
       archivedSessionsHome = mkdtempSync(join(tmpdir(), "codex-accounts-e2e-"));
       accountsFixture = await startAccountsFixture(archivedSessionsHome);
       process.env.CODEX_HOME = accountsFixture.codexHome;
+      if (process.argv.some((arg) => arg.includes("codex-requirements.spec.ts"))) {
+        writeFileSync(join(accountsFixture.codexHome, "requirements.toml"), '[models.new_thread]\nmodel = "gpt-5.4"\nmodel_reasoning_effort = "high"\n');
+      }
       process.env.CODEX_USAGE_TEST_DATA_DIR = accountsFixture.appData;
       process.env.CODEX_CLI_PATH = accountsFixture.cli;
       process.env.CODEX_USAGE_ACCOUNTS_TEST_URL = accountsFixture.url;
@@ -53,6 +98,12 @@ export const config: WebdriverIO.Config = {
       process.env.CODEX_HOME = archivedSessionsHome;
       process.env.CODEX_USAGE_TEST_DATA_DIR = archivedSessionsHome;
       buildArgs.push("--config", JSON.stringify({ identifier: "com.codexusage.desktop.e2e.screenedge" }));
+    } else if (process.argv.some((arg) => arg.includes("session-file-links.spec.ts"))) {
+      archivedSessionsHome = mkdtempSync(join(tmpdir(), "codex-session-links-"));
+      process.env.CODEX_HOME = archivedSessionsHome;
+      process.env.CODEX_USAGE_TEST_DATA_DIR = join(archivedSessionsHome, "app-data");
+      process.env.CODEX_USAGE_TEST_OPEN_FILE = join(archivedSessionsHome, "opened.txt");
+      buildArgs.push("--config", JSON.stringify({ identifier: "com.codexusage.desktop.e2e.sessionlinks" }));
     } else if (process.argv.some((arg) => arg.includes("session-credits.spec.ts"))) {
       archivedSessionsHome = mkdtempSync(join(tmpdir(), "codex-session-credits-e2e-"));
       process.env.CODEX_HOME = archivedSessionsHome;

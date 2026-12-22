@@ -233,6 +233,7 @@ export type CodexResetAnnouncement = {
 };
 
 export type UsageRefreshResponse = {
+  windowHidden?: boolean;
   scan: ScanResponse;
   limits: CodexLimitsResponse | null;
   limitsError: string | null;
@@ -434,6 +435,12 @@ export type ProjectReference = {
   codexProjectRoot?: string;
 };
 
+export type SessionChanges = { updated: SessionDetailRow[]; removed: string[] };
+
+export async function refreshChangedSessions() {
+  return invoke<SessionChanges>("refresh_changed_sessions");
+}
+
 export async function fetchSessionDetails(): Promise<SessionDetailRow[]> {
   return invoke<SessionDetailRow[]>("fetch_session_details");
 }
@@ -464,12 +471,12 @@ export async function fetchProjectDaySessions(project: string, range: RangeKey, 
 }
 
 export type SessionReplayDetail = {
+  revision?: number;
   path: string;
   sessionId: string;
   threadName: string | null;
   modifiedAtMs: number;
   sizeBytes: number;
-  rawJsonl: string;
   agents: Array<{
     path: string;
     sessionId: string;
@@ -558,8 +565,40 @@ export type SessionReplayDetail = {
   }>;
 };
 
-export async function fetchSessionDetail(path: string): Promise<SessionReplayDetail> {
-  return invoke<SessionReplayDetail>("fetch_session_detail", { path });
+export function fetchSessionRaw(path: string, lines?: number[]) {
+  return invoke<string>("fetch_session_raw", { path, lines });
+}
+
+type ReplayTurn = SessionReplayDetail["turns"][number];
+type TurnArray = { [K in keyof ReplayTurn]: ReplayTurn[K] extends unknown[] ? K : never }[keyof ReplayTurn];
+type TurnPrefixes = Record<TurnArray, number>;
+
+export async function fetchSessionDetail(path: string, previous?: SessionReplayDetail | null): Promise<SessionReplayDetail> {
+  const since = previous?.path === path ? previous.revision : undefined;
+  const update = await invoke<SessionReplayDetail & { prefixes?: (TurnPrefixes | true | null)[] }>(
+    "fetch_session_detail", since === undefined ? { path } : { path, since },
+  );
+  if (!previous || !update.prefixes) return update;
+
+  const { prefixes, ...detail } = update;
+  // Unchanged turns are omitted from the wire response. A changed turn
+  // carries only the suffix of each array, including corrections to tools.
+  let next = 0;
+  detail.turns = prefixes.map((keep, index) => {
+    const old = previous.turns[index];
+    if (keep === true) return old;
+    const turn = detail.turns[next++];
+    if (!keep) return turn;
+    for (const key of Object.keys(keep) as TurnArray[]) {
+      const prefix = keep[key];
+      if (prefix === 0) continue;
+      const items = prefix === old[key].length && !turn[key].length
+        ? old[key] : [...old[key].slice(0, prefix), ...turn[key]];
+      Object.assign(turn, { [key]: items });
+    }
+    return turn;
+  });
+  return detail;
 }
 
 export async function revealInFileManager(path: string): Promise<void> {
@@ -582,12 +621,12 @@ export type TrayMenuUpdate = {
   popover?: TrayPopoverData;
 };
 
-export async function updateTray(payload: TrayMenuUpdate): Promise<void> {
+export async function updateTray(payload: TrayMenuUpdate, keepIcon = false): Promise<void> {
   const { indicators, metrics = [], ...menu } = payload;
-  const icon = /Mac/.test(navigator.platform) && indicators && (indicators.length > 0 || metrics.length > 0)
+  const icon = !keepIcon && /Mac/.test(navigator.platform) && indicators && (indicators.length > 0 || metrics.length > 0)
     ? renderTrayIcon(indicators, metrics)
     : null;
-  return invoke<void>("update_tray", { payload: { ...menu, icon } });
+  return invoke<void>("update_tray", { payload: { ...menu, icon, keep_icon: keepIcon } });
 }
 
 export type SessionRescanResponse = {

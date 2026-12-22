@@ -1305,6 +1305,63 @@ describe("App", () => {
     expect(await screen.findByText("Filtering by Project")).toBeInTheDocument();
   }, 15_000);
 
+  it("batches log changes only while viewing sessions and leaves the dashboard alone", async () => {
+    mockLoadedDashboard();
+    const fallback = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "fetch_session_details") return [];
+      if (command === "refresh_changed_sessions") return { updated: [], removed: [] };
+      return fallback(command, args);
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Rescan local logs" })).toBeEnabled());
+    const listeners = () => eventListeners.get("session-logs-changed") ?? [];
+    const calls = (name: string) => invokeMock.mock.calls.filter(([command]) => command === name).length;
+    const overviewRequests = calls("fetch_overview");
+    expect(listeners()).toHaveLength(0);
+    await userEvent.click(screen.getByRole("tab", { name: "Sessions" }));
+    expect(listeners()).toHaveLength(1);
+    for (let i = 0; i < 20; i++) listeners()[0]({ payload: null });
+    await waitFor(() => expect(calls("refresh_changed_sessions")).toBe(1), { timeout: 3000 });
+    expect(calls("fetch_session_details")).toBe(1);
+    expect(calls("fetch_overview")).toBe(overviewRequests);
+    await userEvent.click(screen.getByRole("tab", { name: "Dashboard" }));
+    await waitFor(() => expect(listeners()).toHaveLength(0));
+  });
+
+  it("defers hidden background scans and reloads sessions once on return", async () => {
+    setPageActive(true);
+    mockLoadedDashboard();
+    const fallback = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === "fetch_session_details") return [];
+      if (command === "refresh_changed_sessions") return { updated: [], removed: [] };
+      return fallback(command, args);
+    });
+    render(<App />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Rescan local logs" })).toBeEnabled());
+    await userEvent.click(screen.getByRole("tab", { name: "Sessions" }));
+    const calls = (name: string) => invokeMock.mock.calls.filter(([command]) => command === name).length;
+    await waitFor(() => expect(calls("fetch_session_details")).toBe(1));
+    setPageActive(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    const completed = eventListeners.get("background-refresh-completed")![0];
+    const event = { payload: { scan: scan(1), limits: null, limitsError: null, limitsSkipped: true, windowHidden: true } };
+    await act(async () => {
+      await completed(event);
+      await completed(event);
+      eventListeners.get("session-logs-changed")![0]({ payload: null });
+    });
+    expect(calls("fetch_session_details")).toBe(1);
+    setPageActive(true);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(calls("fetch_session_details")).toBe(2));
+    expect(calls("scan_usage")).toBe(1);
+  });
+
   it("updates the refreshed session without reloading the complete session list", async () => {
     mockLoadedDashboard();
     const fallback = invokeMock.getMockImplementation()!;
@@ -1386,7 +1443,10 @@ describe("App", () => {
       JSON.stringify({ timestamp: "2026-06-11T00:00:01.000Z", type: "event_msg", payload: { type: "assistant_message", turn_id: "turn-1", text: "third-preview-line" } }),
     ].join("\n");
 
-    invokeMock.mockImplementation(async (command: string, args?: { range?: string; path?: string }) => {
+    invokeMock.mockImplementation(async (command: string, args?: { range?: string; path?: string; lines?: number[] }) => {
+      if (command === "fetch_session_raw") {
+        return args?.lines ? args.lines.map((line) => rawJsonl.split("\n")[line - 1]).join("\n") : rawJsonl;
+      }
       if (command === "fetch_codex_limits") {
         return limits(80);
       }
@@ -1435,7 +1495,6 @@ describe("App", () => {
           threadName: "Updated replay summary",
           modifiedAtMs: new Date("2026-06-11T00:00:02.000Z").getTime(),
           sizeBytes: rawJsonl.length,
-          rawJsonl,
           summary: {
             startTime: "2026-06-11T00:00:00.000Z",
             endTime: "2026-06-11T00:00:02.000Z",
@@ -1827,7 +1886,9 @@ describe("App", () => {
 
     const userItem = userButton.parentElement!;
     const rawJsonlButton = within(userItem).getByRole("button", { name: "View raw JSONL" });
+    expect(invokeMock.mock.calls.some(([name]) => name === "fetch_session_raw")).toBe(false);
     await userEvent.click(rawJsonlButton);
+    expect(invokeMock).toHaveBeenCalledWith("fetch_session_raw", { path: "/tmp/session-replay.jsonl", lines: [1] });
     expect(within(userItem).getByText(rawJsonl.split("\n")[0], { exact: true })).toBeInTheDocument();
     await userEvent.click(within(userItem).getByRole("button", { name: "Hide raw JSONL" }));
     expect(screen.queryByText(rawJsonl.split("\n")[0], { exact: true })).not.toBeInTheDocument();
@@ -1979,7 +2040,7 @@ describe("App", () => {
     expect(screen.queryByText(/LONG_TOOL_OUTPUT_TAIL/)).not.toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Raw JSONL" }));
-    expect(screen.getByText("Raw JSONL preview")).toBeInTheDocument();
+    expect(await screen.findByText("Raw JSONL preview")).toBeInTheDocument();
     expect(screen.queryByText(/raw-only-marker/)).not.toBeInTheDocument();
     expect(screen.getByText(/third-preview-line/)).toBeInTheDocument();
 

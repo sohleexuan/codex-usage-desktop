@@ -28,10 +28,18 @@ import { buildMetricCards, getRangeLabel } from "@/lib/usage-dashboard";
 import { getReleaseNotes } from "@/lib/release-notes";
 import type { ScanResponse, SessionDetailRow } from "@/lib/api";
 import { useCodexAccounts } from "@/hooks/use-codex-accounts";
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Sparkles, X, ChevronDown, ChevronUp, AlertTriangle, ArrowLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "react-i18next";
+
+const MarkdownContent = lazy(() => import("@/components/markdown-content").then((module) => ({ default: module.MarkdownContent })));
+
+// Keep scroll, search and disclosure state mounted, but skip data updates
+// while a different panel covers the list or the replay.
+const SessionList = memo(SessionUsageTable, (prev, next) => prev.creditsActive === false && next.creditsActive === false);
+const SessionPanel = memo(SessionDetailModal, (prev, next) =>
+  prev.isActive === false && next.isActive === false && prev.retainReplay === next.retainReplay);
 
 function isSameSession(first: SessionDetailRow, second: SessionDetailRow) {
   return first.threadId && second.threadId ? first.threadId === second.threadId : first.path === second.path;
@@ -146,9 +154,30 @@ export default function App() {
     handleTrayMenuShowChange,
     trayCountdownUnits,
     handleTrayCountdownUnitChange,
-  } = useUsageDashboard(accounts.list, sessionTabs.tabs.length > 0);
+  } = useUsageDashboard(accounts.list, sessionTabs.tabs.length > 0, sessionTabs.selectedId !== null);
 
   const activeSessionId = view === "settings" ? null : sessionTabs.selectedId;
+  // Keep the two most recently viewed replays hot. Older tabs retain navigation state only.
+  const [recentTabs, setRecentTabs] = useState<number[]>([]);
+  useLayoutEffect(() => {
+    if (activeSessionId === null) return;
+    setRecentTabs((recent) => [activeSessionId, ...recent.filter((id) => id !== activeSessionId).slice(0, 1)]);
+  }, [activeSessionId]);
+  useEffect(() => {
+    let timer: number | undefined;
+    function visibilityChanged() {
+      window.clearTimeout(timer);
+      if (document.visibilityState === "hidden") {
+        timer = window.setTimeout(() => setRecentTabs(activeSessionId === null ? [] : [activeSessionId]), 60_000);
+      }
+    }
+    visibilityChanged();
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visibilityChanged);
+    };
+  }, [activeSessionId]);
   const showSessionTabs = view !== "settings" && sessionTabs.tabs.length > 0;
   const projectActive = !!selectedProjectForModal && view !== "settings" && activeSessionId === null && !isResetHistoryOpen;
 
@@ -438,8 +467,8 @@ export default function App() {
                               </div>
                             </div>
                           ) : (
-                            <div className="mt-2 max-h-36 overflow-y-auto rounded-lg bg-indigo-50/50 dark:bg-black/25 p-3 text-xs text-muted-foreground border border-indigo-100 dark:border-white/5 font-mono whitespace-pre-wrap leading-relaxed select-text">
-                              {parsedReleaseNotes}
+                            <div className="mt-2 max-h-36 overflow-y-auto rounded-lg bg-indigo-50/50 dark:bg-black/25 p-3 text-xs text-muted-foreground border border-indigo-100 dark:border-white/5 leading-relaxed select-text">
+                              <Suspense fallback={null}><MarkdownContent content={parsedReleaseNotes} /></Suspense>
                             </div>
                           )
                         ) : null}
@@ -621,7 +650,7 @@ export default function App() {
           ) : null}
 
           {!isLoading && view === "sessions" && !isSessionsLoading ? (
-            <SessionUsageTable
+            <SessionList
               sessions={sessions}
               showSessionCredits={showSessionCredits}
               creditsActive={!hasModal}
@@ -693,10 +722,12 @@ export default function App() {
         />
       )}
       {sessionTabs.tabs.map(({ id, session }) => (
-        <div key={id} id={`session-panel-${id}`} role="tabpanel" aria-labelledby={`session-tab-${id}`} aria-hidden={id !== activeSessionId} inert={id !== activeSessionId} className={`absolute inset-0 z-50 ${id === activeSessionId ? "" : "invisible"}`}>
-          <SessionDetailModal
+        <div key={id} id={`session-panel-${id}`} role="tabpanel" aria-labelledby={`session-tab-${id}`} aria-hidden={id !== activeSessionId} inert={id !== activeSessionId} className={`absolute inset-0 z-50 ${id === activeSessionId ? "" : "hidden"}`}>
+          <SessionPanel
             session={session}
+            sessions={id === activeSessionId ? sessions : undefined}
             isActive={id === activeSessionId}
+            retainReplay={id === activeSessionId || recentTabs.includes(id)}
             showSessionCredits={showSessionCredits}
             onScanComplete={handleSessionScanComplete}
             onClose={closeSessionTab}

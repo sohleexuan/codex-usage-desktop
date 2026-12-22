@@ -43,7 +43,7 @@ use types::{
     CodexLimitsResponse, CodexQuotaForecastResponse, CodexResetAnnouncement,
     CodexWindowActivationResponse, ExportResponse, ModelPricingCatalogResponse,
     MonthlyUsageResponse, OverviewResponse, ProjectAnalyticsResponse, ScanResponse,
-    SessionDetailRow, SessionReplayDetail, UpdateCheckResponse, UpdateDownloadProgress,
+    SessionDetailRow, UpdateCheckResponse, UpdateDownloadProgress,
     UpdateInstallResponse, UsageRefreshResponse,
 };
 
@@ -51,6 +51,8 @@ const DEFAULT_BACKGROUND_RESCAN_INTERVAL: Duration = Duration::from_secs(5 * 60)
 const ALLOWED_BACKGROUND_RESCAN_MINUTES: [u64; 8] = [1, 2, 3, 4, 5, 15, 30, 60];
 
 struct AppState {
+    live_usage: Arc<Mutex<scanner::LiveUsage>>,
+    live_replay: Arc<Mutex<session_replay::LiveReplay>>,
     database_path: PathBuf,
     pricing_cache_path: PathBuf,
     window_activation_marker_path: PathBuf,
@@ -194,6 +196,7 @@ where
     };
 
     Ok(UsageRefreshResponse {
+        window_hidden: false,
         scan,
         limits,
         limits_error,
@@ -222,6 +225,32 @@ async fn scan_usage(state: tauri::State<'_, AppState>) -> Result<ScanResponse, S
 
     tauri::async_runtime::spawn_blocking(move || {
         scan_usage_blocking(&database_path, &pricing_cache_path)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn refresh_changed_sessions(
+    window: tauri::Window,
+    state: tauri::State<'_, AppState>,
+    local_quota: tauri::State<'_, Arc<local_quota::LocalQuota>>,
+) -> Result<scanner::SessionChanges, String> {
+    if !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false) {
+        return Ok(Default::default());
+    }
+    let paths = local_quota.take_pending_sessions();
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let live = state.live_usage.clone();
+    let database_path = state.database_path.clone();
+    let pricing_cache_path = state.pricing_cache_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = db::open_database(&database_path)?;
+        let pricing = pricing::PricingSource::load_cached_or_embedded(Some(pricing_cache_path));
+        let mut cache = live.lock().map_err(|error| error.to_string())?;
+        scanner::refresh_changed_sessions(&mut db, &pricing, None, paths, &mut cache)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -513,19 +542,53 @@ async fn fetch_session_details(
 }
 
 #[tauri::command]
+async fn fetch_session_raw(
+    state: tauri::State<'_, AppState>,
+    path: String,
+    lines: Option<Vec<usize>>,
+) -> Result<String, String> {
+    let live = state.live_replay.clone();
+    let database_path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = db::open_database(&database_path)?;
+        let record = db::query_session_rollup_record(&db, &path)?
+            .ok_or_else(|| "Session file is not indexed".to_string())?;
+        let path = std::path::Path::new(&record.path);
+        match lines {
+            Some(lines) => {
+                let offsets = live
+                    .try_lock()
+                    .ok()
+                    .and_then(|cache| cache.line_offsets(&record.path, &lines));
+                session_file::read_session_lines(path, &lines, offsets).map_err(|e| e.to_string())
+            }
+            None => session_file::read_session_file(path),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn fetch_session_detail(
     state: tauri::State<'_, AppState>,
     path: String,
-) -> Result<SessionReplayDetail, String> {
+    since: Option<u64>,
+) -> Result<session_replay::ReplayUpdate, String> {
+    let live = state.live_replay.clone();
     let database_path = state.database_path.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         let db = db::open_database(&database_path)?;
-        let mut detail = session_replay::fetch_session_detail(&db, &path)?;
+        let mut update = live
+            .lock()
+            .map_err(|error| error.to_string())?
+            .fetch(&db, &path, since)?;
+        let detail = &mut update.detail;
         let names = session_index::load_thread_names();
         detail.thread_name =
             session_index::resolve_thread_name(&detail.path, detail.thread_name.take(), &names);
-        Ok(detail)
+        Ok(update)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -940,8 +1003,83 @@ fn macos_app_bundle(executable: &Path) -> Option<&Path> {
         .then_some(bundle)
 }
 
+const IMAGE_TYPES: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "heic", "svg"];
+
+fn local_document_path(url: &str, image_only: bool) -> Result<PathBuf, String> {
+    let path = reqwest::Url::parse(url)
+        .ok()
+        .filter(|url| url.scheme() == "file" && url.host().is_none())
+        .and_then(|url| url.to_file_path().ok())
+        .ok_or("Invalid local file link")?;
+    let path = path
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    // Session text can come from untrusted sources. Check the actual symlink target.
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    const DOCUMENT_TYPES: &[&str] = &["md", "markdown", "txt", "pdf", "csv", "docx", "xlsx", "pptx"];
+    let allowed = IMAGE_TYPES.contains(&extension.as_str())
+        || (!image_only && DOCUMENT_TYPES.contains(&extension.as_str()));
+    if !path.is_file() || !allowed {
+        return Err(format!("Unsupported document: {}", path.display()));
+    }
+    Ok(path)
+}
+
+fn session_image(path: &str) -> Option<tauri::http::Response<Vec<u8>>> {
+    // convertFileSrc encodes the complete file URL as a single path segment.
+    let url = percent_encoding::percent_decode_str(path.strip_prefix('/')?).decode_utf8().ok()?;
+    let file = local_document_path(&url, true).ok()?;
+    let bytes = std::fs::read(&file).ok()?;
+    let mime = tauri::utils::mime_type::MimeType::parse(&bytes, &file.to_string_lossy());
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    tauri::http::Response::builder()
+        .header("Content-Type", mime)
+        .header("Content-Security-Policy", "default-src 'none'; sandbox")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(bytes)
+        .ok()
+}
+
+fn open_local_document(path: &Path) -> Result<(), String> {
+    #[cfg(feature = "e2e")]
+    if let Some(output) = std::env::var_os("CODEX_USAGE_TEST_OPEN_FILE") {
+        return std::fs::write(output, path.to_string_lossy().as_bytes())
+            .map_err(|e| e.to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Pass the path directly to Explorer without cmd.exe interpreting the filename.
+        let path = path.to_string_lossy();
+        background_process::command("explorer")
+            .arg(path.strip_prefix(r"\\?\").unwrap_or(&path))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let status = std::process::Command::new(opener)
+            .arg(path)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("Could not open {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn open_url(url: String) -> Result<(), String> {
+    if url.starts_with("file:") {
+        return open_local_document(&local_document_path(&url, false)?);
+    }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
@@ -1005,7 +1143,7 @@ struct TrayMenuItemDto {
 #[cfg(target_os = "macos")]
 #[derive(serde::Deserialize)]
 struct TrayIconBitmap {
-    rgba: Vec<u8>,
+    alpha: String,
     width: u32,
     height: u32,
 }
@@ -1022,6 +1160,9 @@ struct TrayMenuUpdate {
     popover: Option<serde_json::Value>,
     #[cfg(target_os = "macos")]
     icon: Option<TrayIconBitmap>,
+    #[cfg(target_os = "macos")]
+    #[serde(default)]
+    keep_icon: bool,
 }
 
 #[tauri::command]
@@ -1034,15 +1175,24 @@ fn update_tray(app: tauri::AppHandle, payload: TrayMenuUpdate) -> Result<(), Str
     if let Some(tray) = app.tray_by_id("main") {
         #[cfg(target_os = "macos")]
         {
+            if payload.keep_icon {
+                return tray
+                    .set_tooltip(Some(&payload.title))
+                    .map_err(|error| error.to_string());
+            }
             if let Some(icon) = payload.icon {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                let alpha = STANDARD
+                    .decode(icon.alpha)
+                    .map_err(|error| error.to_string())?;
                 if icon.width == 0
                     || icon.height == 0
-                    || u64::from(icon.width) * u64::from(icon.height) * 4 != icon.rgba.len() as u64
+                    || u64::from(icon.width) * u64::from(icon.height) != alpha.len() as u64
                 {
                     return Err("Invalid tray icon dimensions".to_string());
                 }
                 let icon = tauri::image::Image::new_owned(
-                    icon.rgba,
+                    alpha.into_iter().flat_map(|a| [0, 0, 0, a]).collect(),
                     icon.width,
                     icon.height,
                 )
@@ -1187,6 +1337,14 @@ fn setup_app_menu(app: &mut tauri::App) -> tauri::Result<()> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol("session-image", |_, request, responder| {
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = session_image(request.uri().path()).unwrap_or_else(|| {
+                    tauri::http::Response::builder().status(404).body(Vec::new()).unwrap()
+                });
+                responder.respond(response);
+            });
+        })
         .plugin(
             tauri_plugin_log::Builder::new()
                 .targets([
@@ -1292,6 +1450,8 @@ pub fn run() {
                     })
                     .ok();
             app.manage(AppState {
+                live_usage: Default::default(),
+                live_replay: Default::default(),
                 database_path: database_path.clone(),
                 pricing_cache_path: pricing_cache_path.clone(),
                 window_activation_marker_path: app_data_dir.join("codex-window-activation.json"),
@@ -1398,7 +1558,18 @@ pub fn run() {
                         local_quota.is_active(),
                         Some(reuse_since),
                     ) {
-                        Ok(refresh_response) => {
+                        Ok(mut refresh_response) => {
+                            refresh_response.window_hidden = app_handle.get_webview_window("main")
+                                .is_none_or(|window| !window.is_visible().unwrap_or(true) || window.is_minimized().unwrap_or(false));
+                            if refresh_response.window_hidden {
+                                let state = app_handle.state::<AppState>();
+                                if let Ok(mut replay) = state.live_replay.try_lock() {
+                                    replay.release();
+                                }
+                                if let Ok(mut usage) = state.live_usage.try_lock() {
+                                    *usage = Default::default();
+                                };
+                            }
                             let _ = app_handle.emit("background-refresh-completed", refresh_response);
                         }
                         Err(error) => {
@@ -1426,6 +1597,7 @@ pub fn run() {
             schedule_cache_rebuild,
             configure_codex_home,
             scan_usage,
+            refresh_changed_sessions,
             rescan_session,
             rescan_project,
             refresh_usage_data,
@@ -1455,6 +1627,7 @@ pub fn run() {
             fetch_project_session_days,
             fetch_project_day_sessions,
             fetch_session_detail,
+            fetch_session_raw,
             update_tray,
             #[cfg(any(target_os = "macos", windows))]
             screen_edge::get_screen_edge_state,

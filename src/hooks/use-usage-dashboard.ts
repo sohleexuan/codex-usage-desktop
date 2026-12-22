@@ -28,11 +28,13 @@ import {
   type UpdateCheckResponse,
   type UpdateDownloadProgress,
   fetchSessionDetails,
+  refreshChangedSessions,
   type CodexLimitWindow,
   type CodexWindowActivationStatus,
   type SessionDetailRow,
   updateTray,
   type TrayMenuItemDto,
+  type TrayMenuUpdate,
   scanUsage,
   fetchUsageDiagnostics,
   configureCodexHome,
@@ -124,7 +126,7 @@ function toUpdateProgressState(progress: UpdateDownloadProgress): UpdateProgress
   };
 }
 
-export function useUsageDashboard(accountList: AccountList | null, keepSessionsCurrent = false) {
+export function useUsageDashboard(accountList: AccountList | null, keepSessionsCurrent = false, sessionSelected = false) {
   const { t, i18n } = useTranslation();
   const [view, setView] = useState<DashboardView>("dashboard");
   const [range, setRange] = useState<RangeKey>("30d");
@@ -370,7 +372,9 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
     setError(null);
   });
 
+  const deferredSessions = useRef(false);
   const loadSessions = useEffectEvent(async () => {
+    deferredSessions.current = false;
     const generation = ++sessionsGeneration.current;
     const data = await fetchSessionDetails();
     if (generation !== sessionsGeneration.current) return;
@@ -378,6 +382,63 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
     setHasLoadedSessions(true);
     setError(null);
   });
+
+  const watchSessions = bootstrapped && !isResetting && view !== "settings" && (view === "sessions" || sessionSelected);
+  useEffect(() => {
+    if (!watchSessions) return;
+    let disposed = false;
+    let timer: number | undefined;
+    let running = false;
+    let pending = false;
+
+    // Batch bursts without postponing updates indefinitely during a long turn.
+    function schedule() {
+      if (disposed || document.visibilityState === "hidden") return;
+      pending = true;
+      if (running || timer !== undefined) return;
+      timer = window.setTimeout(async () => {
+        timer = undefined;
+        if (document.visibilityState === "hidden") return;
+        pending = false;
+        running = true;
+        try {
+          const { updated, removed } = await refreshChangedSessions();
+          if (disposed || (!updated.length && !removed.length)) return;
+          const replaced = new Set([...removed, ...updated.map((row) => row.path)]);
+          updated.sort((a, b) => b.modifiedAtMs - a.modifiedAtMs);
+          setSessions((current) => {
+            const merged: SessionDetailRow[] = [];
+            let index = 0;
+            for (const row of current) {
+              if (replaced.has(row.path)) continue;
+              while (index < updated.length && updated[index].modifiedAtMs >= row.modifiedAtMs) {
+                merged.push(updated[index++]);
+              }
+              merged.push(row);
+            }
+            return merged.concat(updated.slice(index));
+          });
+        } catch (error) {
+          console.warn("Could not refresh changed sessions", error);
+        } finally {
+          running = false;
+          if (pending) schedule();
+        }
+      }, 750);
+    }
+
+    const subscription = listen("session-logs-changed", schedule);
+    window.addEventListener("focus", schedule);
+    document.addEventListener("visibilitychange", schedule);
+    void subscription.then(schedule, (error) => console.warn("Could not watch session logs", error));
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", schedule);
+      document.removeEventListener("visibilitychange", schedule);
+      void subscription.then((stop) => stop(), () => {});
+    };
+  }, [watchSessions]);
 
   const loadCodexLimits = useEffectEvent(async ({ force = false, bypassThrottle = force }: { force?: boolean; bypassThrottle?: boolean } = {}) => {
     if (limitsFetchInFlightRef.current) return;
@@ -561,16 +622,19 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
 
     setScanError(null);
     setHasScanned(true);
-    // Reload overview to keep UI fresh
+    lastAutoScanTimeRef.current = Date.now();
     const filesParsed = refresh.scan?.metrics?.filesParsed ?? 0;
-    const isForeground = document.visibilityState === "visible";
+    const isForeground = document.visibilityState === "visible" && (!refresh.windowHidden || document.hasFocus());
+    // A scheduled scan may already have consumed the file changes in SQLite.
+    // Pull the list once on return, even if the live delta is then empty.
+    if (!isForeground && (view === "sessions" || keepSessionsCurrent)) deferredSessions.current = true;
     if (isForeground || filesParsed > 0) {
       const data = await loadOverview(range);
       if (data?.totals.totalTokens === 0) await loadDiagnostics();
       if (view === "monthly") {
         await loadMonthlyUsage();
       }
-      if (view === "sessions" || keepSessionsCurrent) {
+      if (isForeground && (view === "sessions" || keepSessionsCurrent)) {
         await loadSessions();
       }
     }
@@ -593,6 +657,9 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
     }
 
     function handleActive() {
+      if (document.visibilityState === "visible" && deferredSessions.current) {
+        void loadSessions().catch((error) => console.warn("Could not restore sessions", error));
+      }
       if (document.visibilityState === "visible" && document.hasFocus()) {
         const inactiveDuration = hiddenSince;
         hiddenSince = null;
@@ -664,6 +731,7 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
     };
   }, [bootstrapped]);
 
+  const lastTray = useRef<{ key: string; icon: string } | null>(null);
   // Update tray icon whenever limits, overview, translation, or tray settings change
   useEffect(() => {
     if (!bootstrapped) return;
@@ -791,7 +859,7 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
       addQuota("monthly", monthlyWindow);
     }
 
-    void updateTray({
+    const payload: TrayMenuUpdate = {
       title,
       items,
       indicators,
@@ -815,7 +883,15 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
       },
       show_main_text: t("settings.menu_bar_show_main", { defaultValue: "Show Main Window" }),
       quit_text: t("settings.menu_bar_quit", { defaultValue: "Quit" }),
-    }).catch((err) => {
+    };
+    // Repeated quota samples can have new timestamps but identical tray content.
+    const key = JSON.stringify(payload);
+    if (lastTray.current?.key === key) return;
+    const icon = JSON.stringify([title, indicators, metrics]);
+    const keepIcon = lastTray.current?.icon === icon;
+    lastTray.current = { key, icon };
+    void updateTray(payload, keepIcon).catch((err) => {
+      if (lastTray.current?.icon === icon) lastTray.current = null;
       console.warn("Failed to update tray", err);
     });
   }, [
@@ -880,7 +956,8 @@ export function useUsageDashboard(accountList: AccountList | null, keepSessionsC
   }
 
   const handleLocalScanComplete = useCallback(async (scan: ScanResponse, updatedSession?: SessionDetailRow, previousPath?: string) => {
-    if (updatedSession) setSessions((current) => current.map((session) => session.path === previousPath ? updatedSession : session));
+    if (updatedSession) setSessions((current) => current.map((session) => session.path === previousPath ? updatedSession : session)
+      .sort((a, b) => b.modifiedAtMs - a.modifiedAtMs));
     const generation = ++localReloadGeneration.current;
     const overviewRequest = ++overviewGeneration.current;
     const sessionsRequest = ++sessionsGeneration.current;
