@@ -1118,16 +1118,77 @@ pub(crate) async fn switch_codex_account(
 ) -> Result<SwitchResult, String> {
     let service = service.inner().clone();
     let local_quota = local_quota.inner().clone();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let mut result = tauri::async_runtime::spawn_blocking(move || {
         let result = service.switch(&account_id, &expected_auth_context);
         local_quota.auth_changed();
         result
     })
     .await
     .map_err(|_| "accountTaskFailed")??;
+    if restart_codex_desktop() {
+        result.restart_required = false;
+    }
     changed(&app);
     Ok(result)
 }
+
+/// Custom build: after switching accounts, restart the Codex desktop app so
+/// the new login takes effect without the user restarting it manually.
+/// Returns true when no manual restart is needed (app restarted or not running).
+#[cfg(windows)]
+fn restart_codex_desktop() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = r#"
+$log = Join-Path $env:TEMP 'codex-usage-restart.log'
+function Find-Codex {
+  Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $_.ProcessName -match '^(Codex|ChatGPT)$' -and
+    $_.Path -and
+    $_.Path -notlike '*\resources\codex.exe' -and
+    $_.Path -notlike '*codex-usage*'
+  }
+}
+$procs = @(Find-Codex)
+"$(Get-Date -Format o) found $($procs.Count): $($procs.Path -join '; ')" | Out-File $log -Append
+if ($procs.Count -eq 0) { exit 0 }
+$exe = $procs[0].Path
+$procs | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+Start-Sleep -Milliseconds 1000
+@(Find-Codex) | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 700
+try {
+  if ($exe -like '*\WindowsApps\*') {
+    Start-Process explorer.exe 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App'
+  } else {
+    Start-Process $exe
+  }
+  "$(Get-Date -Format o) relaunched $exe" | Out-File $log -Append
+} catch {
+  "$(Get-Date -Format o) relaunch failed: $_" | Out-File $log -Append
+  Start-Process $exe -ErrorAction SilentlyContinue
+}
+"#;
+    std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+fn restart_codex_desktop() -> bool {
+    false
+}
+
 #[tauri::command]
 pub(crate) async fn remove_codex_account(
     app: tauri::AppHandle,
